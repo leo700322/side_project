@@ -1,6 +1,7 @@
 - **狀態**：已完成 v1 原型（5 階段無痛闖關＋多邊形能力雷達圖＋三層弱點診斷 Dashboard＋全階段教材匯入中心）
 - **檔案**：`easy_learn/index.html`、`easy_learn/app.js`、`easy_learn/data.js`、`easy_learn/styles.css`
 - **下一件**：實測英文聽說（`reservation` 等）與國中三大版示範題 1–2 週，依實測回饋微調題型或擴充新單元
+- **更新日期**：2026-11-06
 
 ---
 
