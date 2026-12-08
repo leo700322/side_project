@@ -11,6 +11,10 @@ const EasyLearnApp = {
   practiceAttempts: 0,
   practiceFirstTryCorrect: 0,
   consecutiveWrongOnCurrent: 0,
+  lastPracticeAccuracy: null,
+  stepAnswered: false,
+  step3FreeSubmitted: false,
+  currentShuffledCorrectIndex: 0,
   combo: 0,
   radarMode: "brain", // "brain" or "subject"
   selectedSubjectFilter: null,
@@ -51,12 +55,87 @@ const EasyLearnApp = {
         aiConfig: {
           provider: "gemini",
           apiKey: "",
-          endpoint: ""
+          endpoint: "",
+          model: ""
         }
       };
       this.saveState();
+    } else if (!this.state.aiConfig) {
+      this.state.aiConfig = { provider: "gemini", apiKey: "", endpoint: "", model: "" };
+    } else if (this.state.aiConfig.model === undefined) {
+      this.state.aiConfig.model = "";
     }
-    this.currentQuestId = this.state.quests[0].id;
+    this.currentQuestId = this.state.quests[0] ? this.state.quests[0].id : null;
+  },
+
+  // Escape HTML special characters to prevent XSS and broken markup
+  escapeHtml(str) {
+    if (str === null || str === undefined) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  },
+
+  // Fisher-Yates shuffle for options while tracking the new correctIndex
+  shuffleOptions(options, correctIndex) {
+    const indices = options.map((_, i) => i);
+    for (let i = indices.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [indices[i], indices[j]] = [indices[j], indices[i]];
+    }
+    return {
+      options: indices.map((i) => options[i]),
+      correctIndex: indices.indexOf(correctIndex)
+    };
+  },
+
+  // Map subject text to 6-axis subjectStats key
+  resolveSubjectKey(subject) {
+    const s = String(subject || "");
+    if (/數學|math/i.test(s)) return "math";
+    if (/自然|理化|物理|化學|生物|science/i.test(s)) return "science";
+    if (/國文|國語|中文|mandarin/i.test(s)) return "mandarin";
+    if (/程式|python|coding|資訊|演算法/i.test(s)) return "coding";
+    if (/聽說|listening/i.test(s)) return "engListening";
+    return "engReading";
+  },
+
+  // Check if either an API key or a custom OpenAI-compatible/Ollama endpoint is configured
+  hasLLMConfig() {
+    const cfg = this.state && this.state.aiConfig;
+    if (!cfg) return false;
+    return Boolean(
+      (cfg.apiKey && cfg.apiKey.trim()) ||
+      (cfg.provider === "openai" && cfg.endpoint && cfg.endpoint.trim())
+    );
+  },
+
+  // Disable all option buttons in the active quest stage to prevent score farming
+  disableCurrentOptions() {
+    document.querySelectorAll("#quest-stage-container .option-btn").forEach((btn) => {
+      btn.disabled = true;
+    });
+  },
+
+  // Get local YYYY-MM-DD string
+  getLocalTodayStr() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  },
+
+  // Calculate integer day difference between two YYYY-MM-DD strings
+  getDaysDiff(fromDateStr, toDateStr) {
+    const [fy, fm, fd] = fromDateStr.split("-").map(Number);
+    const [ty, tm, td] = toDateStr.split("-").map(Number);
+    const fromUtc = Date.UTC(fy, fm - 1, fd);
+    const toUtc = Date.UTC(ty, tm - 1, td);
+    return Math.floor((toUtc - fromUtc) / 86400000);
   },
 
   // Persist state to localStorage
@@ -131,7 +210,7 @@ const EasyLearnApp = {
     select.innerHTML = ordered
       .map(
         (q) =>
-          `<option value="${q.id}">[${q.subject}] ${q.title}</option>`
+          `<option value="${this.escapeHtml(q.id)}">[${this.escapeHtml(q.subject)}] ${this.escapeHtml(q.title)}</option>`
       )
       .join("");
 
@@ -152,6 +231,9 @@ const EasyLearnApp = {
     this.practiceAttempts = 0;
     this.practiceFirstTryCorrect = 0;
     this.consecutiveWrongOnCurrent = 0;
+    this.lastPracticeAccuracy = null;
+    this.stepAnswered = false;
+    this.step3FreeSubmitted = false;
 
     const sel = document.getElementById("quest-selector");
     if (sel) sel.value = questId;
@@ -295,19 +377,23 @@ const EasyLearnApp = {
   // STEP 0: 10-second icebreaker to trigger initial dopamine
   renderStep0Icebreaker(container, quest) {
     const ib = quest.icebreaker;
+    const shuffled = this.shuffleOptions(ib.options, ib.correctIndex);
+    this.currentShuffledCorrectIndex = shuffled.correctIndex;
+    this.stepAnswered = false;
+
     container.innerHTML = `
       <div class="core-box">
         <div style="font-size: 0.85rem; color: var(--accent-gold); font-weight: 700; margin-bottom: 6px;">
           🚀 啟動多巴胺破冰（不用看書，憑直覺選 10 秒過關！）
         </div>
-        <div style="font-size: 1.08rem; font-weight: 700;">${ib.question}</div>
+        <div style="font-size: 1.08rem; font-weight: 700;">${this.escapeHtml(ib.question)}</div>
       </div>
       <div class="option-list">
-        ${ib.options
+        ${shuffled.options
           .map(
             (opt, idx) => `
           <button class="option-btn" onclick="EasyLearnApp.handleIcebreakerAnswer(${idx}, this)">
-            ${opt}
+            ${this.escapeHtml(opt)}
           </button>
         `
           )
@@ -318,30 +404,41 @@ const EasyLearnApp = {
   },
 
   handleIcebreakerAnswer(idx, btnEl) {
+    if (this.stepAnswered) return;
     const quest = this.getCurrentQuest();
     const ib = quest.icebreaker;
     const fb = document.getElementById("step0-feedback");
 
-    if (idx === ib.correctIndex) {
+    if (idx === this.currentShuffledCorrectIndex) {
+      this.stepAnswered = true;
+      this.disableCurrentOptions();
       btnEl.classList.add("correct");
       this.combo++;
       this.addReward(10, 15, "resilience", 2);
       this.renderTopStats("pill-combo");
       fb.innerHTML = `
         <div class="feedback-banner success">
-          🎉 ${ib.encouragement}（連擊 Combo x${this.combo}）
+          🎉 ${this.escapeHtml(ib.encouragement)}（連擊 Combo x${this.combo}）
           <div style="margin-top: 10px;">
             <button class="btn btn-primary" onclick="EasyLearnApp.nextStep()">進入關卡 1：抓唯一重點 →</button>
           </div>
         </div>
       `;
     } else {
+      btnEl.disabled = true;
       btnEl.classList.add("gentle-retry");
       fb.innerHTML = `
         <div class="feedback-banner hint">
-          😊 沒關係，破冰題不扣分！試試看第一個最直覺的選項吧！
+          😊 沒關係，破冰題不扣分！換個最直覺的選項試試看吧！
         </div>
       `;
+    }
+  },
+
+  speakCurrentLearn() {
+    const quest = this.getCurrentQuest();
+    if (quest && quest.learn && quest.learn.speakText) {
+      this.speakText(quest.learn.speakText);
     }
   },
 
@@ -352,27 +449,27 @@ const EasyLearnApp = {
       <div class="core-box">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
           <span class="badge badge-blue">階段 1：可理解輸入（只看 1 個重點，絕不長篇大論）</span>
-          <button class="btn btn-outline btn-sm" onclick="EasyLearnApp.speakText('${ln.speakText.replace(/'/g, "\\'")}')">
+          <button class="btn btn-outline btn-sm" onclick="EasyLearnApp.speakCurrentLearn()">
             🔊 點擊聽發音／朗讀
           </button>
         </div>
         <div style="font-size: 1.12rem; font-weight: 700; margin-bottom: 8px;">
-          ${ln.corePoint}
+          ${this.escapeHtml(ln.corePoint)}
         </div>
         <div style="background: rgba(56, 189, 248, 0.1); padding: 10px 14px; border-radius: 8px; font-size: 0.95rem;">
-          🗣️ <strong>核心示範句：</strong> ${ln.speakText}<br/>
-          <span style="color: var(--text-muted); font-size: 0.88rem;">（${ln.speakMeaning}）</span>
+          🗣️ <strong>核心示範句：</strong> ${this.escapeHtml(ln.speakText)}<br/>
+          <span style="color: var(--text-muted); font-size: 0.88rem;">（${this.escapeHtml(ln.speakMeaning)}）</span>
         </div>
       </div>
 
       <div class="metaphor-box">
-        ${ln.metaphor}
+        ${this.escapeHtml(ln.metaphor)}
       </div>
 
       <div style="background: var(--bg-soft); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px;">
         <div style="font-weight: 700; font-size: 0.9rem; margin-bottom: 6px;">📌 30 秒記住這 3 點就夠了：</div>
         <ul style="padding-left: 20px; font-size: 0.92rem; color: var(--text-muted);">
-          ${ln.keyTakeaways.map((k) => `<li>${k}</li>`).join("")}
+          ${ln.keyTakeaways.map((k) => `<li>${this.escapeHtml(k)}</li>`).join("")}
         </ul>
       </div>
 
@@ -393,10 +490,13 @@ const EasyLearnApp = {
   renderStep2Practice(container, quest) {
     const practices = quest.practices;
     const currentP = practices[this.practiceSubIndex];
+    const shuffled = this.shuffleOptions(currentP.options, currentP.correctIndex);
+    this.currentShuffledCorrectIndex = shuffled.correctIndex;
+    this.stepAnswered = false;
 
     container.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-        <span class="badge badge-gold">${currentP.level}</span>
+        <span class="badge badge-gold">${this.escapeHtml(currentP.level)}</span>
         <span style="font-size: 0.85rem; color: var(--text-muted);">
           練習進度：${this.practiceSubIndex + 1} / ${practices.length}（答錯給提示、不扣分）
         </span>
@@ -404,20 +504,20 @@ const EasyLearnApp = {
 
       ${
         currentP.exampleBox
-          ? `<div class="metaphor-box" style="margin-top:0;">📖 ${currentP.exampleBox}</div>`
+          ? `<div class="metaphor-box" style="margin-top:0;">📖 ${this.escapeHtml(currentP.exampleBox)}</div>`
           : ""
       }
 
       <div class="core-box">
-        <div style="font-weight: 700; white-space: pre-line;">${currentP.prompt}</div>
+        <div style="font-weight: 700; white-space: pre-line;">${this.escapeHtml(currentP.prompt)}</div>
       </div>
 
       <div class="option-list">
-        ${currentP.options
+        ${shuffled.options
           .map(
             (opt, idx) => `
           <button class="option-btn" onclick="EasyLearnApp.handlePracticeAnswer(${idx}, this)">
-            ${opt}
+            ${this.escapeHtml(opt)}
           </button>
         `
           )
@@ -429,13 +529,16 @@ const EasyLearnApp = {
   },
 
   handlePracticeAnswer(idx, btnEl) {
+    if (this.stepAnswered) return;
     const quest = this.getCurrentQuest();
     const currentP = quest.practices[this.practiceSubIndex];
     const fb = document.getElementById("step2-feedback");
 
     this.practiceAttempts++;
 
-    if (idx === currentP.correctIndex) {
+    if (idx === this.currentShuffledCorrectIndex) {
+      this.stepAnswered = true;
+      this.disableCurrentOptions();
       btnEl.classList.add("correct");
       if (this.consecutiveWrongOnCurrent === 0) {
         this.practiceFirstTryCorrect++;
@@ -449,6 +552,7 @@ const EasyLearnApp = {
       const accuracyPct = Math.round(
         (this.practiceFirstTryCorrect / quest.practices.length) * 100
       );
+      this.lastPracticeAccuracy = accuracyPct;
 
       fb.innerHTML = `
         <div class="feedback-banner success">
@@ -458,7 +562,7 @@ const EasyLearnApp = {
               !isLast
                 ? `<button class="btn btn-primary" onclick="EasyLearnApp.nextPracticeSubStep()">下一階練習 →</button>`
                 : `<button class="btn btn-gold" onclick="EasyLearnApp.checkTeachingGate(${accuracyPct})">
-                    完成練習（正確率 ${Math.max(accuracyPct, 80)}%），解鎖「當小老師」關卡 →
+                    完成練習（首次答對率 ${accuracyPct}%），檢查「當小老師」解鎖資格 →
                    </button>`
             }
           </div>
@@ -466,6 +570,7 @@ const EasyLearnApp = {
       `;
     } else {
       // Zero-punishment gentle hint + Barbara Oakley Diffuse Mode helper if wrong twice
+      btnEl.disabled = true;
       btnEl.classList.add("gentle-retry");
       this.consecutiveWrongOnCurrent++;
 
@@ -474,14 +579,14 @@ const EasyLearnApp = {
           <div class="feedback-banner diffuse">
             🧘 <strong>【大腦發散模式啟動】</strong> 連續卡關代表大腦正在建立新神經連結！<br/>
             先深呼吸一口氣，偷看一下剛剛的比喻：<br/>
-            <em>「${quest.learn.metaphor}」</em><br/>
-            💡 專屬提示：${currentP.hint}
+            <em>「${this.escapeHtml(quest.learn.metaphor)}」</em><br/>
+            💡 專屬提示：${this.escapeHtml(currentP.hint)}
           </div>
         `;
       } else {
         fb.innerHTML = `
           <div class="feedback-banner hint">
-            💡 <strong>不扣分小提示：</strong>${currentP.hint}（再試一次就能過關！）
+            💡 <strong>不扣分小提示：</strong>${this.escapeHtml(currentP.hint)}（再試一次就能過關！）
           </div>
         `;
       }
@@ -494,15 +599,44 @@ const EasyLearnApp = {
     this.renderQuestStep();
   },
 
+  retryPractice() {
+    this.practiceSubIndex = 0;
+    this.practiceAttempts = 0;
+    this.practiceFirstTryCorrect = 0;
+    this.consecutiveWrongOnCurrent = 0;
+    this.stepAnswered = false;
+    this.renderQuestStep();
+  },
+
   checkTeachingGate(accuracyPct) {
-    this.showToast("🔓 已通過 80% 教學閘門！現在換你當小老師教 AI 學伴！");
+    if (accuracyPct < 80) {
+      const fb = document.getElementById("step2-feedback");
+      this.showToast(`目前首次答對率 ${accuracyPct}%（需達 80%），先重練一次鞏固記憶再教小泡！`);
+      if (fb) {
+        fb.innerHTML = `
+          <div class="feedback-banner hint">
+            🌱 <strong>差一點就達標囉！</strong> 本輪首次答對率為 <strong>${accuracyPct}%</strong>（需達 80% 才解鎖「當小老師」）。<br/>
+            沒關係不扣分，趁剛看過提示再快速練一次，大腦會記得更牢！
+            <div style="margin-top: 10px;">
+              <button class="btn btn-primary" onclick="EasyLearnApp.retryPractice()">🔄 重新挑戰 3 階梯練習</button>
+            </div>
+          </div>
+        `;
+      }
+      return;
+    }
+    this.showToast(`🔓 首次答對率 ${accuracyPct}%（達 80% 閘門）！現在換你當小老師教 AI 學伴！`);
     this.nextStep();
   },
 
   // STEP 3: Teach AI Buddy (Default click error-catching + Optional free-form AI API chat)
   renderStep3TeachBuddy(container, quest) {
     const tb = quest.teachBuddy;
-    const hasApiKey = Boolean(this.state.aiConfig && this.state.aiConfig.apiKey);
+    const hasLLM = this.hasLLMConfig();
+    const shuffled = this.shuffleOptions(tb.options, tb.correctIndex);
+    this.currentShuffledCorrectIndex = shuffled.correctIndex;
+    this.stepAnswered = false;
+    this.step3FreeSubmitted = false;
 
     container.innerHTML = `
       <div class="core-box" style="border-color: var(--accent-purple);">
@@ -511,23 +645,23 @@ const EasyLearnApp = {
           <span style="font-size: 0.82rem; color: var(--text-muted);">教學閘門 ≥ 80% 已解鎖</span>
         </div>
         <div style="font-size: 1.02rem; font-weight: 700; color: #ddd6fe; margin-bottom: 8px;">
-          🐣 ${tb.buddyName} 跑來問你：
+          🐣 ${this.escapeHtml(tb.buddyName)} 跑來問你：
         </div>
         <div style="background: rgba(167, 139, 250, 0.14); padding: 12px 14px; border-radius: 10px; font-size: 0.98rem;">
-          ${tb.buddyStatement}
+          ${this.escapeHtml(tb.buddyStatement)}
         </div>
       </div>
 
       <div style="font-weight: 700; margin: 12px 0 8px;">
-        👩‍🏫 【方式 A：免打字點選抓錯】${tb.taskPrompt}
+        👩‍🏫 【方式 A：免打字點選抓錯】${this.escapeHtml(tb.taskPrompt)}
       </div>
 
       <div class="option-list">
-        ${tb.options
+        ${shuffled.options
           .map(
             (opt, idx) => `
           <button class="option-btn" onclick="EasyLearnApp.handleTeachBuddyChoice(${idx}, this)">
-            ${opt}
+            ${this.escapeHtml(opt)}
           </button>
         `
           )
@@ -538,10 +672,10 @@ const EasyLearnApp = {
       <div style="background: var(--bg-soft); border: 1px solid var(--border-color); border-radius: 12px; padding: 14px; margin-top: 16px;">
         <div style="font-weight: 700; font-size: 0.92rem; margin-bottom: 6px;">
           💬 【方式 B：用自己的話講給小泡聽（支援 AI API 自由對話）】
-          <span class="badge badge-blue">${hasApiKey ? "已連結 AI 金鑰" : "免金鑰智慧回饋／可於設定填入金鑰"}</span>
+          <span class="badge badge-blue">${hasLLM ? "已連結 AI / 本機模型" : "免金鑰關鍵詞檢核模式"}</span>
         </div>
-        <textarea id="teach-free-input" class="textarea-field" style="min-height: 70px;" placeholder="試著用你自己的白話文寫下（或用語音輸入）怎麼糾正小泡..."></textarea>
-        <button class="btn btn-outline btn-sm" onclick="EasyLearnApp.submitFreeTeach()">
+        <textarea id="teach-free-input" class="textarea-field" style="min-height: 70px;" placeholder="試著用你自己的白話文寫下（至少 10 字，需點出核心觀念）怎麼糾正小泡..."></textarea>
+        <button class="btn btn-outline btn-sm" id="btn-submit-free-teach" onclick="EasyLearnApp.submitFreeTeach()">
           📤 送出我的講解給小泡
         </button>
       </div>
@@ -551,11 +685,14 @@ const EasyLearnApp = {
   },
 
   handleTeachBuddyChoice(idx, btnEl) {
+    if (this.stepAnswered) return;
     const quest = this.getCurrentQuest();
     const tb = quest.teachBuddy;
     const fb = document.getElementById("step3-feedback");
 
-    if (idx === tb.correctIndex) {
+    if (idx === this.currentShuffledCorrectIndex) {
+      this.stepAnswered = true;
+      this.disableCurrentOptions();
       btnEl.classList.add("correct");
       this.combo++;
       this.addReward(20, 35, "teaching", 5);
@@ -563,7 +700,7 @@ const EasyLearnApp = {
 
       fb.innerHTML = `
         <div class="feedback-banner success">
-          🐣 <strong>${tb.buddyName}：</strong>「${tb.buddySuccessReply}」<br/>
+          🐣 <strong>${this.escapeHtml(tb.buddyName)}：</strong>「${this.escapeHtml(tb.buddySuccessReply)}」<br/>
           🏆 獲得「最佳小老師」獎勵 +20 金幣！教學表達力大幅提升！
           <div style="margin-top: 10px;">
             <button class="btn btn-primary" onclick="EasyLearnApp.nextStep()">進入最後一關：間隔複習充能與應用 →</button>
@@ -571,6 +708,7 @@ const EasyLearnApp = {
         </div>
       `;
     } else {
+      btnEl.disabled = true;
       btnEl.classList.add("gentle-retry");
       fb.innerHTML = `
         <div class="feedback-banner hint">
@@ -580,7 +718,21 @@ const EasyLearnApp = {
     }
   },
 
+  // Extract meaningful English words or Chinese 2+ char terms for offline teach-back check
+  extractCoreKeywords(quest) {
+    const source = `${quest.title || ""} ${quest.learn.corePoint || ""}`;
+    const engMatches = source.match(/[a-zA-Z]{3,}/g) || [];
+    const zhMatches = source.match(/[\u4e00-\u9fff]{2,}/g) || [];
+    const stopWords = new Set(["the", "and", "for", "with", "that", "this", "核心", "觀念", "單字", "句型", "常用", "搭配", "代表", "意思", "就是"]);
+    const tokens = [...engMatches.map((w) => w.toLowerCase()), ...zhMatches];
+    return [...new Set(tokens.filter((t) => !stopWords.has(t)))].slice(0, 12);
+  },
+
   async submitFreeTeach() {
+    if (this.step3FreeSubmitted) {
+      this.showToast("本關自由講解已完成，請點擊按鈕進入下一關！");
+      return;
+    }
     const input = document.getElementById("teach-free-input").value.trim();
     const fb = document.getElementById("step3-feedback");
     const quest = this.getCurrentQuest();
@@ -591,15 +743,30 @@ const EasyLearnApp = {
       return;
     }
 
-    const apiKey = this.state.aiConfig && this.state.aiConfig.apiKey;
-    if (!apiKey) {
-      // Offline heuristic evaluation so it works smoothly without an API key
+    if (!this.hasLLMConfig()) {
+      // Offline heuristic validation: require >= 10 chars and at least 1 core keyword
+      const keywords = this.extractCoreKeywords(quest);
+      const lowerInput = input.toLowerCase();
+      const matched = keywords.some((kw) => lowerInput.includes(kw));
+
+      if (input.length < 10 || (keywords.length > 0 && !matched)) {
+        fb.innerHTML = `
+          <div class="feedback-banner hint">
+            🐣 <strong>${this.escapeHtml(tb.buddyName)}：</strong>「我還沒有完全聽懂耶！可以多寫幾句（至少 10 個字），並點出關鍵字（例如：<code>${this.escapeHtml(keywords.slice(0, 3).join(" / "))}</code>）再教我一次嗎？」
+          </div>
+        `;
+        return;
+      }
+
+      this.step3FreeSubmitted = true;
+      const submitBtn = document.getElementById("btn-submit-free-teach");
+      if (submitBtn) submitBtn.disabled = true;
       this.combo++;
-      this.addReward(25, 40, "teaching", 6);
+      this.addReward(10, 15, "teaching", 2);
       fb.innerHTML = `
         <div class="feedback-banner success">
-          🐣 <strong>${tb.buddyName}（本機智慧回饋）：</strong><br/>
-          「謝謝你親口用自己的話教我：『${input}』！對照核心重點（${quest.learn.corePoint}），我完全聽懂了！」
+          🐣 <strong>${this.escapeHtml(tb.buddyName)}（口述練習完成）：</strong><br/>
+          「謝謝你用自己的話教我：『${this.escapeHtml(input)}』！對照核心重點（${this.escapeHtml(quest.learn.corePoint)}），我有抓到方向了！」
           <div style="margin-top: 10px;">
             <button class="btn btn-primary" onclick="EasyLearnApp.nextStep()">進入最後一關：間隔複習充能與應用 →</button>
           </div>
@@ -608,32 +775,53 @@ const EasyLearnApp = {
       return;
     }
 
-    // Call configured AI API (Gemini or OpenAI-compatible)
+    // Call configured AI API (Gemini or OpenAI-compatible / Ollama) and evaluate passed flag
     fb.innerHTML = `<div class="feedback-banner hint">🐣 小泡正在認真聽你講解並思考中...</div>`;
     try {
-      const reply = await this.callLLM(
-        `${tb.aiSystemContext}\n核心正確知識：${quest.learn.corePoint}`,
-        `使用者對你說：「${input}」。請以呆萌學伴小泡的口吻回覆（80字內）。`
+      const rawReply = await this.callLLM(
+        `${tb.aiSystemContext}\n核心正確知識：${quest.learn.corePoint}\n請判斷使用者的講解是否正確指出了關鍵觀念或錯誤，並嚴格只輸出 JSON（不要加 markdown code fence）：{"passed": true或false, "reply": "以呆萌學伴小泡的口吻回覆，80字內"}`,
+        `使用者對你說：「${input}」`
       );
-      this.combo++;
-      this.addReward(25, 40, "teaching", 6);
-      fb.innerHTML = `
-        <div class="feedback-banner success">
-          🐣 <strong>${tb.buddyName}（AI 即時對話）：</strong><br/>
-          ${reply}
-          <div style="margin-top: 10px;">
-            <button class="btn btn-primary" onclick="EasyLearnApp.nextStep()">進入最後一關：間隔複習充能與應用 →</button>
+
+      let passed = false;
+      let replyText = rawReply;
+      try {
+        const cleaned = rawReply.replace(/```json|```/g, "").trim();
+        const parsed = JSON.parse(cleaned);
+        if (typeof parsed.passed === "boolean") passed = parsed.passed;
+        if (parsed.reply) replyText = parsed.reply;
+      } catch (parseErr) {
+        passed = !/再想|不對|搞混|錯誤|還沒有懂/.test(rawReply);
+      }
+
+      if (passed) {
+        this.step3FreeSubmitted = true;
+        const submitBtn = document.getElementById("btn-submit-free-teach");
+        if (submitBtn) submitBtn.disabled = true;
+        this.combo++;
+        this.addReward(20, 35, "teaching", 5);
+        fb.innerHTML = `
+          <div class="feedback-banner success">
+            🐣 <strong>${this.escapeHtml(tb.buddyName)}（AI 即時對話・通過）：</strong><br/>
+            ${this.escapeHtml(replyText)}
+            <div style="margin-top: 10px;">
+              <button class="btn btn-primary" onclick="EasyLearnApp.nextStep()">進入最後一關：間隔複習充能與應用 →</button>
+            </div>
           </div>
-        </div>
-      `;
+        `;
+      } else {
+        fb.innerHTML = `
+          <div class="feedback-banner hint">
+            🐣 <strong>${this.escapeHtml(tb.buddyName)}（追問中）：</strong><br/>
+            ${this.escapeHtml(replyText)}<br/>
+            <span style="font-size: 0.84rem; color: var(--text-muted);">（試著調整一下你的講解，再送出一次給小泡聽！）</span>
+          </div>
+        `;
+      }
     } catch (err) {
       fb.innerHTML = `
         <div class="feedback-banner hint">
-          ⚠️ AI API 連線失敗（${err.message}），已自動切換為本機回饋：<br/>
-          🐣 <strong>${tb.buddyName}：</strong>「${tb.buddySuccessReply}」
-          <div style="margin-top: 10px;">
-            <button class="btn btn-primary" onclick="EasyLearnApp.nextStep()">進入最後一關：間隔複習充能與應用 →</button>
-          </div>
+          ⚠️ AI API 連線失敗（${this.escapeHtml(err.message)}），請改用上方「方式 A：免打字點選抓錯」，或檢查設定頁的金鑰與端點。
         </div>
       `;
     }
@@ -642,22 +830,26 @@ const EasyLearnApp = {
   // STEP 4 & 5: Spaced Repetition Variant & Real-World Transfer
   renderStep4ReviewComplete(container, quest) {
     const rv = quest.reviewVariant;
+    const shuffled = this.shuffleOptions(rv.options, rv.correctIndex);
+    this.currentShuffledCorrectIndex = shuffled.correctIndex;
+    this.stepAnswered = false;
+
     container.innerHTML = `
       <div class="core-box">
         <div style="margin-bottom: 8px;">
           <span class="badge badge-green">階段 4 & 5：間隔複習變化題 × 真實情境遷移</span>
         </div>
         <div style="font-size: 1.05rem; font-weight: 700;">
-          ${rv.prompt}
+          ${this.escapeHtml(rv.prompt)}
         </div>
       </div>
 
       <div class="option-list">
-        ${rv.options
+        ${shuffled.options
           .map(
             (opt, idx) => `
           <button class="option-btn" onclick="EasyLearnApp.handleReviewVariantAnswer(${idx}, this)">
-            ${opt}
+            ${this.escapeHtml(opt)}
           </button>
         `
           )
@@ -669,34 +861,39 @@ const EasyLearnApp = {
   },
 
   handleReviewVariantAnswer(idx, btnEl) {
+    if (this.stepAnswered) return;
     const quest = this.getCurrentQuest();
     const rv = quest.reviewVariant;
     const fb = document.getElementById("step4-feedback");
 
-    if (idx === rv.correctIndex) {
+    if (idx === this.currentShuffledCorrectIndex) {
+      this.stepAnswered = true;
+      this.disableCurrentOptions();
       btnEl.classList.add("correct");
       this.combo++;
       this.addReward(30, 50, "application", 5);
       this.addReward(0, 0, "retention", 4);
-      this.markQuestProgressInTracking(quest);
+      const dayNote = this.markQuestProgressInTracking(quest, this.lastPracticeAccuracy);
       this.renderQuickWeakList();
 
       fb.innerHTML = `
         <div class="feedback-banner success">
           🏆 <strong>恭喜完成單一完整循環（學 → 練 → 教 → 複習應用）！</strong><br/>
-          ✅ 解析：${rv.explanation}<br/>
-          📈 右側「多邊形能力值」已向外擴張，並已自動寫入「1 / 3 / 7 / 14 天間隔複習追蹤表」！
+          ✅ 解析：${this.escapeHtml(rv.explanation)}<br/>
+          📅 間隔追蹤：${this.escapeHtml(dayNote)}<br/>
+          📈 右側「多邊形能力值」已向外擴張！
           <div style="margin-top: 12px; display: flex; gap: 10px; flex-wrap: wrap;">
             <button class="btn btn-gold" onclick="EasyLearnApp.switchTab('tab-dashboard')">
               📊 查看多邊形與三層弱點診斷 Dashboard
             </button>
-            <button class="btn btn-outline" onclick="EasyLearnApp.selectQuest('${quest.id}')">
+            <button class="btn btn-outline" onclick="EasyLearnApp.selectQuest('${this.escapeHtml(quest.id)}')">
               🔄 再玩一次本關
             </button>
           </div>
         </div>
       `;
     } else {
+      btnEl.disabled = true;
       btnEl.classList.add("gentle-retry");
       fb.innerHTML = `
         <div class="feedback-banner hint">
@@ -711,10 +908,13 @@ const EasyLearnApp = {
     this.renderQuestStep();
   },
 
-  // Update or insert record in the 1/3/7/14 day tracking table when a quest finishes
-  markQuestProgressInTracking(quest) {
+  // Update or insert record in the 1/3/7/14 day tracking table based on real elapsed days
+  markQuestProgressInTracking(quest, practiceAccuracy = null) {
     let rec = this.state.tracking.find((r) => r.questId === quest.id);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = this.getLocalTodayStr();
+    const effectiveAcc = practiceAccuracy !== null ? practiceAccuracy : 90;
+    let statusMsg = "";
+
     if (!rec) {
       rec = {
         id: "tr-" + Date.now(),
@@ -731,26 +931,46 @@ const EasyLearnApp = {
         day3: null,
         day7: null,
         day14: null,
-        accuracy: 90,
-        weakStageNote: "已完成首次完整循環，等待第 1、3、7、14 天間隔複習充能"
+        accuracy: effectiveAcc,
+        weakStageNote: "已完成當天（Day 0）完整循環，請於第 1、3、7、14 天回來複習充能"
       };
       this.state.tracking.unshift(rec);
+      statusMsg = rec.weakStageNote;
     } else {
-      rec.day0 = true;
-      if (rec.day1 !== true) rec.day1 = true;
-      else if (rec.day3 !== true) rec.day3 = true;
-      else if (rec.day7 !== true) rec.day7 = true;
-      else if (rec.day14 !== true) rec.day14 = true;
+      if (rec.day0 !== true) {
+        rec.firstDate = today;
+        rec.day0 = true;
+        rec.accuracy = effectiveAcc;
+        rec.weakStageNote = "已完成當天（Day 0）完整循環，請於第 1、3、7、14 天回來複習充能";
+      } else {
+        const diff = this.getDaysDiff(rec.firstDate, today);
+        if (diff < 1) {
+          rec.weakStageNote = "今日已完成記憶鞏固（同日重複練習不跨天打勾，請於第 1 天再來複習）";
+        } else if (diff < 3) {
+          rec.day1 = true;
+          rec.weakStageNote = "已完成第 1 天間隔複習，等待第 3 天充能";
+        } else if (diff < 7) {
+          rec.day3 = true;
+          rec.weakStageNote = "已完成第 3 天間隔複習，等待第 7 天延遲測驗";
+        } else if (diff < 14) {
+          rec.day7 = true;
+          rec.weakStageNote = "已通過第 7 天延遲測驗！等待第 14 天最終考驗即可獲得已精通";
+        } else {
+          rec.day14 = true;
+        }
+        rec.accuracy = practiceAccuracy !== null
+          ? Math.round(((rec.accuracy || 75) + practiceAccuracy) / 2)
+          : rec.accuracy;
+      }
 
-      rec.accuracy = Math.min(100, (rec.accuracy || 75) + 12);
       if (rec.day7 === true && rec.day14 === true) {
         rec.weakStageNote = "🏅 第 7、14 天延遲測驗皆通過！已獲得真・精通徽章！";
-      } else {
-        rec.weakStageNote = "剛完成專項補強，記憶強度已回升！待完成後續延遲複習";
       }
+      statusMsg = rec.weakStageNote;
     }
     this.saveState();
     this.renderTopStats("pill-mastery");
+    return statusMsg;
   },
 
   // ============================================================================
@@ -867,11 +1087,11 @@ const EasyLearnApp = {
           <div style="background: var(--bg-soft); border: 1px solid var(--border-color); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px;">
             <div>
               <div style="font-size: 0.9rem; font-weight: 700;">
-                <span class="traffic-dot ${dotClass}"></span>[${item.subject}] ${item.itemTitle}
+                <span class="traffic-dot ${dotClass}"></span>[${this.escapeHtml(item.subject)}] ${this.escapeHtml(item.itemTitle)}
               </div>
-              <div style="font-size: 0.78rem; color: var(--text-muted);">${item.weakStageNote}</div>
+              <div style="font-size: 0.78rem; color: var(--text-muted);">${this.escapeHtml(item.weakStageNote)}</div>
             </div>
-            <button class="btn btn-primary btn-sm" onclick="EasyLearnApp.jumpToReinforce('${item.questId}')">
+            <button class="btn btn-primary btn-sm" data-qid="${this.escapeHtml(item.questId)}" onclick="EasyLearnApp.jumpToReinforce(this.dataset.qid)">
               3分鐘補強
             </button>
           </div>
@@ -941,9 +1161,9 @@ const EasyLearnApp = {
         const isSel = this.selectedSubjectFilter === subj;
         const dot = info.needsFix > 0 ? "dot-red" : info.mastered === info.total ? "dot-green" : "dot-yellow";
         return `
-          <div class="drill-card ${isSel ? "selected" : ""}" onclick="EasyLearnApp.filterBySubject('${subj}')">
+          <div class="drill-card ${isSel ? "selected" : ""}" data-subj="${this.escapeHtml(subj)}" onclick="EasyLearnApp.filterBySubject(this.dataset.subj)">
             <div style="display:flex; justify-content:space-between; align-items:center;">
-              <strong style="font-size: 1rem;"><span class="traffic-dot ${dot}"></span>${subj}</strong>
+              <strong style="font-size: 1rem;"><span class="traffic-dot ${dot}"></span>${this.escapeHtml(subj)}</strong>
               <span class="badge badge-blue">平均正確率 ${avgAcc}%</span>
             </div>
             <div style="font-size: 0.83rem; color: var(--text-muted); margin-top: 6px;">
@@ -983,9 +1203,9 @@ const EasyLearnApp = {
         const isSel = this.selectedUnitFilter === u.unitTitle;
 
         return `
-          <div class="drill-card ${isSel ? "selected" : ""}" onclick="EasyLearnApp.filterByUnit('${u.unitTitle}')">
-            <div style="font-size: 0.78rem; color: var(--primary); font-weight: 700;">${u.publisher} ・ ${u.subject}</div>
-            <div style="font-weight: 700; margin: 4px 0;"><span class="traffic-dot ${dot}"></span>${u.unitTitle}</div>
+          <div class="drill-card ${isSel ? "selected" : ""}" data-unit="${this.escapeHtml(u.unitTitle)}" onclick="EasyLearnApp.filterByUnit(this.dataset.unit)">
+            <div style="font-size: 0.78rem; color: var(--primary); font-weight: 700;">${this.escapeHtml(u.publisher)} ・ ${this.escapeHtml(u.subject)}</div>
+            <div style="font-weight: 700; margin: 4px 0;"><span class="traffic-dot ${dot}"></span>${this.escapeHtml(u.unitTitle)}</div>
             <div style="font-size: 0.82rem; color: var(--text-muted);">${statusLabel}（共 ${u.items.length} 個章節知識點）</div>
           </div>
         `;
@@ -1008,19 +1228,19 @@ const EasyLearnApp = {
           <div style="background: var(--bg-soft); border: 1px solid ${borderCol}; border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;">
             <div>
               <div style="font-size: 0.8rem; color: var(--text-muted);">
-                ${r.publisher} ＞ ${r.subject} ＞ ${r.unitTitle}
+                ${this.escapeHtml(r.publisher)} ＞ ${this.escapeHtml(r.subject)} ＞ ${this.escapeHtml(r.unitTitle)}
               </div>
               <div style="font-size: 1rem; font-weight: 700; margin: 2px 0;">
-                ${r.chapterTitle || r.itemTitle}
+                ${this.escapeHtml(r.chapterTitle || r.itemTitle)}
                 <span class="badge ${isMastered ? "badge-green" : isWeak ? "badge-warm" : "badge-gold"}">
                   練習正確率 ${r.accuracy}%
                 </span>
               </div>
               <div style="font-size: 0.86rem; color: ${isWeak ? "#fed7aa" : "var(--text-muted)"};">
-                🔍 <strong>診斷結果：</strong>${r.weakStageNote}
+                🔍 <strong>診斷結果：</strong>${this.escapeHtml(r.weakStageNote)}
               </div>
             </div>
-            <button class="btn btn-primary btn-sm" onclick="EasyLearnApp.jumpToReinforce('${r.questId}')">
+            <button class="btn btn-primary btn-sm" data-qid="${this.escapeHtml(r.questId)}" onclick="EasyLearnApp.jumpToReinforce(this.dataset.qid)">
               ⚡ 立即花 3 分鐘補強此章節
             </button>
           </div>
@@ -1052,9 +1272,9 @@ const EasyLearnApp = {
 
         return `
           <tr>
-            <td style="font-weight: 700;">${r.itemTitle}</td>
-            <td style="font-size: 0.82rem; color: var(--text-muted);">${r.publisher}<br/>${r.subject}</td>
-            <td>${r.firstDate}</td>
+            <td style="font-weight: 700;">${this.escapeHtml(r.itemTitle)}</td>
+            <td style="font-size: 0.82rem; color: var(--text-muted);">${this.escapeHtml(r.publisher)}<br/>${this.escapeHtml(r.subject)}</td>
+            <td>${this.escapeHtml(r.firstDate)}</td>
             <td class="check-cell" onclick="EasyLearnApp.toggleDayCheck(${idx}, 'day0')" title="點擊切換 ✓ / ✗ / 空白">${fmtCell(r.day0)}</td>
             <td class="check-cell" onclick="EasyLearnApp.toggleDayCheck(${idx}, 'day1')" title="點擊切換 ✓ / ✗ / 空白">${fmtCell(r.day1)}</td>
             <td class="check-cell" onclick="EasyLearnApp.toggleDayCheck(${idx}, 'day3')" title="點擊切換 ✓ / ✗ / 空白">${fmtCell(r.day3)}</td>
@@ -1062,8 +1282,9 @@ const EasyLearnApp = {
             <td class="check-cell" onclick="EasyLearnApp.toggleDayCheck(${idx}, 'day14')" title="點擊切換 ✓ / ✗ / 空白">${fmtCell(r.day14)}</td>
             <td style="text-align:center; font-weight:700;">${passCount}</td>
             <td>${statusHtml}</td>
-            <td>
-              <button class="btn btn-outline btn-sm" onclick="EasyLearnApp.jumpToReinforce('${r.questId}')">複習</button>
+            <td style="white-space: nowrap;">
+              <button class="btn btn-outline btn-sm" data-qid="${this.escapeHtml(r.questId)}" onclick="EasyLearnApp.jumpToReinforce(this.dataset.qid)">複習</button>
+              <button class="btn btn-outline btn-sm" style="border-color: var(--accent-warm); color: var(--accent-warm);" onclick="EasyLearnApp.deleteTrackingItem(${idx})" title="刪除此筆紀錄">🗑️</button>
             </td>
           </tr>
         `;
@@ -1088,6 +1309,21 @@ const EasyLearnApp = {
     this.renderTopStats("pill-mastery");
     this.renderDashboard();
     this.renderQuickWeakList();
+  },
+
+  deleteTrackingItem(rowIndex) {
+    const rec = this.state.tracking[rowIndex];
+    if (!rec) return;
+    this.state.tracking.splice(rowIndex, 1);
+    if (rec.questId && rec.questId.startsWith("q-custom-")) {
+      this.state.quests = this.state.quests.filter((q) => q.id !== rec.questId);
+    }
+    this.saveState();
+    this.populateQuestSelector();
+    this.renderTopStats();
+    this.renderDashboard();
+    this.renderQuickWeakList();
+    this.showToast(`🗑️ 已刪除「${rec.itemTitle}」追蹤紀錄`);
   },
 
   // Export tracking table as CSV (compatible with Excel)
@@ -1152,7 +1388,7 @@ const EasyLearnApp = {
               <span class="badge badge-gold">${cat.grade}</span>
               <strong style="margin-left: 6px;">${cat.subject}</strong>
             </div>
-            <button class="btn btn-primary btn-sm" onclick="EasyLearnApp.importCurriculumSkeleton('${cat.id}')">
+            <button class="btn btn-primary btn-sm" data-catid="${this.escapeHtml(cat.id)}" onclick="EasyLearnApp.importCurriculumSkeleton(this.dataset.catid)">
               📥 一鍵匯入此版本章節骨架
             </button>
           </div>
@@ -1160,8 +1396,8 @@ const EasyLearnApp = {
             ${cat.units
               .map(
                 (u) =>
-                  `<li><strong>${u.unitTitle}</strong>：${u.chapters
-                    .map((c) => c.title)
+                  `<li><strong>${this.escapeHtml(u.unitTitle)}</strong>：${u.chapters
+                    .map((c) => this.escapeHtml(c.title))
                     .join("、")}</li>`
               )
               .join("")}
@@ -1178,7 +1414,7 @@ const EasyLearnApp = {
     if (!cat) return;
 
     let addedCount = 0;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = this.getLocalTodayStr();
 
     cat.units.forEach((unit) => {
       unit.chapters.forEach((chap) => {
@@ -1258,7 +1494,7 @@ const EasyLearnApp = {
     const newId = "q-custom-" + Date.now();
     let newQuest = null;
 
-    if (useAI && this.state.aiConfig && this.state.aiConfig.apiKey) {
+    if (useAI && this.hasLLMConfig()) {
       this.showToast("🤖 AI 正在將筆記轉換為 5 階段闖關卡...");
       try {
         const prompt = `請將以下學習筆記轉成 JSON 格式的闖關卡（不要加 markdown code fence，直接輸出合法 JSON）：
@@ -1269,12 +1505,16 @@ JSON 欄位結構：
   "icebreakerQuestion": "10秒直覺破冰問題",
   "icebreakerOptions": ["正確選項", "趣味干擾項1", "趣味干擾項2"],
   "metaphor": "一句話生活比喻",
-  "practice1Prompt": "看範例填空題",
-  "practice1Options": ["正確答案", "錯誤1", "錯誤2"],
+  "practice1Prompt": "Step 1 看範例填空或觀念辨析題",
+  "practice1Options": ["正確答案", "合理干擾項1", "合理干擾項2"],
+  "practice2Prompt": "Step 2 半提示挖空回想題",
+  "practice2Options": ["正確答案", "合理干擾項1", "合理干擾項2"],
+  "practice3Prompt": "Step 3 獨立應用或除錯挑戰題",
+  "practice3Options": ["正確答案", "合理干擾項1", "合理干擾項2"],
   "buddyMistake": "呆萌學伴小泡常犯的錯誤說法",
-  "buddyCorrectionOptions": ["正確糾正小泡的話", "錯誤附和", "離題說法"],
-  "reviewPrompt": "間隔複習變化題",
-  "reviewOptions": ["正確答案", "錯誤1", "錯誤2"]
+  "buddyCorrectionOptions": ["正確糾正小泡的話", "錯誤附和", "常見誤解"],
+  "reviewPrompt": "間隔複習情境變化題",
+  "reviewOptions": ["正確答案", "合理干擾項1", "合理干擾項2"]
 }`;
         const rawJson = await this.callLLM("你是《大腦喜歡這樣學》課程設計師，只輸出純 JSON。", prompt);
         const cleaned = rawJson.replace(/```json|```/g, "").trim();
@@ -1320,7 +1560,7 @@ JSON 欄位結構：
       subject,
       unitTitle: "自訂匯入單元",
       chapterTitle: title,
-      firstDate: new Date().toISOString().slice(0, 10),
+      firstDate: this.getLocalTodayStr(),
       day0: null,
       day1: null,
       day3: null,
@@ -1339,29 +1579,58 @@ JSON 欄位結構：
     this.showToast("🎉 已將筆記轉成 5 階段闖關卡，現在直接開始闖關！");
   },
 
+  // Build a real fill-in-the-blank / keyword-recall question from plain text notes
+  buildOfflineClozeQuestion(title, coreText) {
+    const cleanTitle = title.replace(/^.*[:：]\s*/, "");
+    const engWord = (coreText.match(/\b[a-zA-Z]{4,}\b/) || [])[0];
+    const quotedTerm = (coreText.match(/「([^」]{2,12})」/) || [])[1];
+    const targetTerm = engWord || quotedTerm || cleanTitle.split(/[（(]/)[0].trim();
+
+    if (targetTerm && coreText.includes(targetTerm) && coreText.length > targetTerm.length + 4) {
+      const blanked = coreText.replace(targetTerm, "______");
+      const maskedHint = targetTerm.length > 2
+        ? `${targetTerm[0]}${"_".repeat(Math.min(targetTerm.length - 2, 5))}${targetTerm[targetTerm.length - 1]}`
+        : "______";
+      return {
+        targetTerm,
+        maskedHint,
+        blankedSentence: blanked
+      };
+    }
+    return {
+      targetTerm: cleanTitle,
+      maskedHint: cleanTitle.slice(0, 2) + "...",
+      blankedSentence: `關於「______」的核心重點：${coreText}`
+    };
+  },
+
   // Helper to construct a playable 5-stage quest from plain text notes
   buildAutoQuestFromText({ id, stage, publisher, subject, unitTitle, title, coreText, metaphor, aiData }) {
     const cleanTitle = title.replace(/^.*[:：]\s*/, "");
+    const subjectKey = this.resolveSubjectKey(subject);
+    const cloze = this.buildOfflineClozeQuestion(title, coreText);
+    const firstClause = coreText.split(/[。！？\n]/).filter(Boolean)[0] || coreText;
+
     return {
       id,
       stage,
       subject,
-      subjectKey: "engReading",
+      subjectKey,
       publisher,
       unitId: "u-custom",
       unitTitle,
       title,
       estimatedMinutes: 5,
       icebreaker: {
-        question: aiData
+        question: (aiData && aiData.icebreakerQuestion)
           ? aiData.icebreakerQuestion
-          : `【10秒無痛破冰】今天我們要用 5 分鐘掌握「${title}」，準備好先拿第一筆金幣了嗎？`,
-        options: aiData
+          : `【10秒無痛破冰】在學習「${cleanTitle}」之前，你覺得學習這類觀念最快的方式是什麼？`,
+        options: (aiData && Array.isArray(aiData.icebreakerOptions))
           ? aiData.icebreakerOptions
           : [
-              `準備好了！我們先抓「${cleanTitle}」最核心的 1 個重點！`,
-              "我要把整本 500 頁課本從第 1 頁背到最後一頁",
-              "略過重點直接睡覺"
+              `先抓「${cloze.targetTerm}」的核心定義與 1 個實例`,
+              "從頭抄寫課本十遍不思考意義",
+              "把所有相關名詞全部混在一起背"
             ],
         correctIndex: 0,
         encouragement: "太棒了！不從頭念到尾，只抓最關鍵的核心組塊！"
@@ -1373,8 +1642,8 @@ JSON 欄位結構：
         metaphor,
         keyTakeaways: [
           `核心主題：${title}`,
-          `關鍵概念：${coreText.slice(0, 60)}`,
-          "記憶訣竅：搭配生活比喻與主動回想，不死背文字"
+          `關鍵字詞：${cloze.targetTerm}`,
+          `核心摘要：${firstClause.slice(0, 65)}`
         ]
       },
       practices: [
@@ -1382,73 +1651,81 @@ JSON 欄位結構：
           level: "Step 1/3 看範例跟練",
           type: "choice",
           exampleBox: `範例重點：${coreText}`,
-          prompt: aiData
+          prompt: (aiData && aiData.practice1Prompt)
             ? aiData.practice1Prompt
-            : `根據上方重點，關於「${title}」下列哪項敘述正確？`,
-          options: aiData
+            : `對照上方範例，填入最適合的關鍵詞完成核心句子：\n${cloze.blankedSentence}`,
+          options: (aiData && Array.isArray(aiData.practice1Options))
             ? aiData.practice1Options
             : [
-                coreText,
-                `「${cleanTitle}」完全不需要理解，也沒有任何規則`,
-                `以上皆非`
+                cloze.targetTerm,
+                `${cloze.targetTerm}（相反／否定概念）`,
+                "無關的隨機詞彙"
               ],
           correctIndex: 0,
-          hint: "對照一下上方黃色範例框裡的核心句子喔！"
+          hint: `對照上方範例框，空格對應的是「${cloze.maskedHint}」喔！`
         },
         {
           level: "Step 2/3 半提示回想",
           type: "choice",
           exampleBox: `提示比喻：${metaphor}`,
-          prompt: `當我們要回想並應用「${cleanTitle}」時，最關鍵的核心觀念是什麼？`,
-          options: [
-            `掌握「${coreText.slice(0, 45)}...」並能舉例說明`,
-            "只背頁碼不看內容",
-            "把意思完全顛倒過來記"
-          ],
+          prompt: (aiData && aiData.practice2Prompt)
+            ? aiData.practice2Prompt
+            : `【半提示回想】提示字首字尾「${cloze.maskedHint}」，下列哪句最符合「${cleanTitle}」的核心用途？`,
+          options: (aiData && Array.isArray(aiData.practice2Options))
+            ? aiData.practice2Options
+            : [
+                firstClause,
+                `「${cloze.targetTerm}」只是裝飾用詞，沒有實際意義`,
+                "使用時不需要考慮任何條件或搭配"
+              ],
           correctIndex: 0,
-          hint: "想想看剛剛的記憶組塊比喻！"
+          hint: "想想看剛剛的記憶組塊比喻與第一條核心摘要！"
         },
         {
           level: "Step 3/3 獨立挑戰",
           type: "choice",
           exampleBox: "",
-          prompt: `不看提示挑戰：如果同學問你「${title}」的重點，你會怎麼回答？`,
-          options: [
-            coreText,
-            "這題沒有任何重點",
-            "我還沒看過這個詞"
-          ],
+          prompt: (aiData && aiData.practice3Prompt)
+            ? aiData.practice3Prompt
+            : `不看提示挑戰：如果想向朋友簡短解釋「${cloze.targetTerm}」，哪個說法最準確？`,
+          options: (aiData && Array.isArray(aiData.practice3Options))
+            ? aiData.practice3Options
+            : [
+                firstClause,
+                `把「${cloze.targetTerm}」當成完全相反的意思來用`,
+                "只要死背拼字順序，不用管它怎麼使用"
+              ],
           correctIndex: 0,
-          hint: "第一個選項就是你剛剛親手整理的精華重點！"
+          hint: "回想階段 1 的核心定義，挑出真正能解釋用途的說法！"
         }
       ],
       teachBuddy: {
         buddyName: "呆萌學伴 小泡",
-        buddyStatement: aiData
+        buddyStatement: (aiData && aiData.buddyMistake)
           ? `小泡說：「${aiData.buddyMistake}」`
-          : `小泡說：「我念『${title}』的時候，都不看核心意思，只把字從頭抄十遍就覺得自己學會了，結果隔天全部忘光光！」`,
+          : `小泡說：「我念『${cleanTitle}』的時候，只把『${cloze.targetTerm}』抄十遍，完全不管它的核心意思（${firstClause.slice(0, 30)}...），結果隔天就忘光了！」`,
         taskPrompt: "請當小老師幫小泡導正這個學習盲點：",
-        options: aiData
+        options: (aiData && Array.isArray(aiData.buddyCorrectionOptions))
           ? aiData.buddyCorrectionOptions
           : [
-              `小泡，抄十遍是「被動輸入」很容易忘！要記住核心：「${coreText}」，再用生活比喻回想一次才算學會！`,
+              `小泡，抄十遍是「被動輸入」很容易忘！要記住「${cloze.targetTerm}」的核心意思（${firstClause.slice(0, 40)}），再用生活比喻回想一次！`,
               "那你應該抄一百遍就會記住了。",
-              "乾脆不要學了。"
+              "把定義跟相反詞全部背在一起比較快。"
             ],
         correctIndex: 0,
-        buddySuccessReply: "原來抓出 1 句核心重點加上比喻回想這麼有效！謝謝小老師救了我！🎉",
+        buddySuccessReply: "原來抓出核心重點加上比喻回想這麼有效！謝謝小老師救了我！🎉",
         aiSystemContext: `你是呆萌學伴小泡，正在跟使用者學習「${title}」（核心內容：${coreText}）。請向使用者提問並讓他教你。`
       },
       reviewVariant: {
-        prompt: aiData
+        prompt: (aiData && aiData.reviewPrompt)
           ? aiData.reviewPrompt
-          : `【間隔複習與情境應用】在真實情境中遇到「${cleanTitle}」時，下列哪個做法最符合我們學到的核心重點？`,
-        options: aiData
+          : `【間隔複習與情境應用】在實際測驗或生活情境中遇到「${cloze.targetTerm}」時，下列哪個判斷最正確？`,
+        options: (aiData && Array.isArray(aiData.reviewOptions))
           ? aiData.reviewOptions
           : [
-              `直接運用「${coreText}」的原則來判斷與解決問題`,
-              "隨便猜一個相反的結果",
-              "放棄思考"
+              `依據核心原則（${firstClause.slice(0, 45)}）來作答與應用`,
+              "直接套用字面猜測，不用管原本規則",
+              "把所有條件都反過來套用"
             ],
         correctIndex: 0,
         explanation: `太穩了！你已經把「${title}」內化成自己的長期記憶組塊了！`
@@ -1464,13 +1741,17 @@ JSON 欄位結構：
     document.getElementById("ai-provider").value = this.state.aiConfig.provider || "gemini";
     document.getElementById("ai-api-key").value = this.state.aiConfig.apiKey || "";
     document.getElementById("ai-endpoint").value = this.state.aiConfig.endpoint || "";
+    const modelEl = document.getElementById("ai-model");
+    if (modelEl) modelEl.value = this.state.aiConfig.model || "";
   },
 
   saveAISettings() {
+    const modelEl = document.getElementById("ai-model");
     this.state.aiConfig = {
       provider: document.getElementById("ai-provider").value,
       apiKey: document.getElementById("ai-api-key").value.trim(),
-      endpoint: document.getElementById("ai-endpoint").value.trim()
+      endpoint: document.getElementById("ai-endpoint").value.trim(),
+      model: modelEl ? modelEl.value.trim() : ""
     };
     this.saveState();
     this.renderQuestStep();
@@ -1478,11 +1759,11 @@ JSON 欄位結構：
   },
 
   clearAISettings() {
-    this.state.aiConfig = { provider: "gemini", apiKey: "", endpoint: "" };
+    this.state.aiConfig = { provider: "gemini", apiKey: "", endpoint: "", model: "" };
     this.saveState();
     this.loadAISettingsToForm();
     this.renderQuestStep();
-    this.showToast("已清除金鑰，恢復為預設免金鑰互動模式。");
+    this.showToast("已清除金鑰與端點，恢復為預設免金鑰互動模式。");
   },
 
   async callLLM(systemPrompt, userPrompt) {
@@ -1511,14 +1792,16 @@ JSON 欄位結構：
       return text || "小泡聽懂了！謝謝小老師！";
     } else {
       const endpoint = cfg.endpoint || "https://api.openai.com/v1/chat/completions";
+      const modelName = cfg.model || "gpt-4o-mini";
+      const headers = { "Content-Type": "application/json" };
+      if (cfg.apiKey && cfg.apiKey.trim()) {
+        headers.Authorization = `Bearer ${cfg.apiKey.trim()}`;
+      }
       const res = await fetch(endpoint, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.apiKey}`
-        },
+        headers,
         body: JSON.stringify({
-          model: "gpt-4o-mini",
+          model: modelName,
           messages: [
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt }
@@ -1538,7 +1821,15 @@ JSON 欄位結構：
   },
 
   exportJSON() {
-    const blob = new Blob([JSON.stringify(this.state, null, 2)], {
+    // Strip API key from exported backup to prevent accidental credential leaks
+    const safeExport = {
+      ...this.state,
+      aiConfig: {
+        ...(this.state.aiConfig || {}),
+        apiKey: ""
+      }
+    };
+    const blob = new Blob([JSON.stringify(safeExport, null, 2)], {
       type: "application/json"
     });
     const url = URL.createObjectURL(blob);
@@ -1547,6 +1838,7 @@ JSON 欄位結構：
     a.download = "easylearn_backup.json";
     a.click();
     URL.revokeObjectURL(url);
+    this.showToast("📦 已匯出學習進度 JSON（為保安全已自動排除 API Key）");
   },
 
   importJSON(event) {
@@ -1567,6 +1859,35 @@ JSON 欄位結構：
       }
     };
     reader.readAsText(file);
+  },
+
+  clearDemoData() {
+    const baseProfile = JSON.parse(JSON.stringify(window.EASYLEARN_DATA.defaultProfile));
+    baseProfile.xp = 0;
+    baseProfile.coins = 0;
+    baseProfile.streakDays = 0;
+    baseProfile.bestCombo = 0;
+    baseProfile.brainStats = { ...baseProfile.brainStatsBaseline };
+    baseProfile.subjectStats = {
+      engListening: 50,
+      engReading: 50,
+      math: 50,
+      science: 50,
+      mandarin: 50,
+      coding: 50
+    };
+    this.state = {
+      profile: baseProfile,
+      quests: JSON.parse(JSON.stringify(window.EASYLEARN_DATA.quests)),
+      tracking: [],
+      aiConfig: this.state && this.state.aiConfig
+        ? this.state.aiConfig
+        : { provider: "gemini", apiKey: "", endpoint: "", model: "" }
+    };
+    this.combo = 0;
+    this.saveState();
+    this.init();
+    this.showToast("🧹 已清空示範紀錄，保留內建關卡並從零開始！");
   },
 
   resetAllData() {

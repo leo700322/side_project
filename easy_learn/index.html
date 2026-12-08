@@ -294,6 +294,9 @@
           <label style="font-size: 0.85rem; font-weight: 700;">自訂 Endpoint 網址（選填，OpenAI / Ollama 用）</label>
           <input type="text" id="ai-endpoint" class="input-field" placeholder="預設留空即可；本機 Ollama 可填 http://localhost:11434/v1/chat/completions" />
 
+          <label style="font-size: 0.85rem; font-weight: 700;">自訂模型名稱（選填，OpenAI / Ollama 用）</label>
+          <input type="text" id="ai-model" class="input-field" placeholder="預設 gpt-4o-mini；本機 Ollama 可填 llama3.2 或 qwen2.5" />
+
           <div style="display: flex; gap: 10px; margin-top: 8px;">
             <button class="btn btn-primary" onclick="EasyLearnApp.saveAISettings()">💾 儲存 AI 設定</button>
             <button class="btn btn-outline" onclick="EasyLearnApp.clearAISettings()">清除金鑰</button>
@@ -313,6 +316,9 @@
               📂 匯入 JSON 進度
               <input type="file" accept=".json" style="display: none;" onchange="EasyLearnApp.importJSON(event)" />
             </label>
+            <button class="btn btn-outline" style="border-color: var(--accent-warm); color: var(--accent-warm);" onclick="EasyLearnApp.clearDemoData()">
+              🧹 清空示範資料（從零開始）
+            </button>
             <button class="btn btn-outline" style="border-color: var(--accent-warm); color: var(--accent-warm);" onclick="EasyLearnApp.resetAllData()">
               🔄 還原預設範例資料
             </button>

@@ -80,7 +80,7 @@ window.EASYLEARN_DATA = {
           unitId: "u-jh-math-1",
           unitTitle: "第 1 單元：整數的運算與科學記號",
           chapters: [
-            { chapId: "q-jh-math-neg", title: "1-1 正負數與絕對值", hasBuiltInQuest: true },
+            { chapId: "q-jh-math-neg", title: "1-1 正負數與絕對值", hasBuiltInQuest: false },
             { chapId: "q-jh-math-add", title: "1-2 正負數的加減（欠錢還錢法）", hasBuiltInQuest: false }
           ]
         },
@@ -88,7 +88,7 @@ window.EASYLEARN_DATA = {
           unitId: "u-jh-math-2",
           unitTitle: "第 2 單元：因數分解與分數運算",
           chapters: [
-            { chapId: "q-jh-math-gcd", title: "2-1 質因數分解與最大公因數", hasBuiltInQuest: true }
+            { chapId: "q-jh-math-gcd", title: "2-1 質因數分解與最大公因數", hasBuiltInQuest: false }
           ]
         },
         {
@@ -111,7 +111,7 @@ window.EASYLEARN_DATA = {
           unitId: "u-jh-eng-1",
           unitTitle: "Unit 1–2：過去進行式與連接詞 when/while",
           chapters: [
-            { chapId: "q-jh-eng-when", title: "L2：when 與 while 的長短動作搭配", hasBuiltInQuest: true }
+            { chapId: "q-jh-eng-when", title: "L2：when 與 while 的長短動作搭配", hasBuiltInQuest: false }
           ]
         },
         {
@@ -141,7 +141,7 @@ window.EASYLEARN_DATA = {
           unitId: "u-jh-sci-2",
           unitTitle: "第 6 單元：力與壓力",
           chapters: [
-            { chapId: "q-jh-sci-force", title: "6-1 摩擦力與壓力面積關係", hasBuiltInQuest: true }
+            { chapId: "q-jh-sci-force", title: "6-1 摩擦力與壓力面積關係", hasBuiltInQuest: false }
           ]
         }
       ]
@@ -175,7 +175,7 @@ window.EASYLEARN_DATA = {
           unitId: "u-sh-eng-vocab",
           unitTitle: "學測高頻核心字彙 Level 3–4",
           chapters: [
-            { chapId: "q-adult-eng-reservation", title: "字彙組塊：reservation /预约與保留", hasBuiltInQuest: true }
+            { chapId: "q-adult-eng-reservation", title: "字彙組塊：reservation / 預約與保留", hasBuiltInQuest: true }
           ]
         }
       ]
@@ -885,7 +885,7 @@ window.EASYLEARN_DATA = {
     {
       id: "tr-6",
       questId: "q-adult-py-dict",
-      itemTitle: "語法：Python Dictionary 键值查詢與 .get()",
+      itemTitle: "語法：Python Dictionary 鍵值查詢與 .get()",
       stage: "adult",
       publisher: "成人／大學資訊模組",
       subject: "程式語言（Python）",
